@@ -10,8 +10,8 @@
     "gen:icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "@phosphor-icons/react": "^2.1.7",
-    "@supabase/supabase-js": "^2.45.4",
     "next": "^15.0.3",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",

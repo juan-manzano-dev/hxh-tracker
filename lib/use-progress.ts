@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getSupabaseClient, isSupabaseConfigured } from "./supabase";
+import { fetchRow, saveRow, NotConfiguredError } from "./remote";
 import { generateSyncId, isValidSyncId } from "./sync-id";
 import {
   readStoredProgress,
@@ -13,6 +13,7 @@ import type { Progress, HistoryEntry, RewatchEntry } from "./types";
 import { TOTAL_EPISODES } from "./seasons";
 
 const DEBOUNCE_MS = 700;
+const POLL_MS = 15_000;
 
 export type SyncStatus = "local" | "syncing" | "synced" | "offline" | "error";
 
@@ -90,68 +91,56 @@ export function useProgress() {
     setIsOnline(navigator.onLine);
   }, []);
 
-  // --- fetch remote + realtime subscription ---
+  // --- fetch remote on load, on focus and every POLL_MS while visible ---
   useEffect(() => {
     if (!syncId) return;
-    const supabase = getSupabaseClient();
-    if (!supabase) {
-      setStatus("offline");
-      return;
-    }
-
+    const id = syncId;
     let cancelled = false;
+    let configured = true;
 
-    async function pullRemote() {
-      setStatus("syncing");
-      const { data, error } = await supabase!
-        .from("hxh_progress")
-        .select("*")
-        .eq("sync_id", syncId)
-        .maybeSingle();
-
-      if (cancelled) return;
-
-      if (error) {
-        setStatus("error");
+    async function pullRemote(initial: boolean) {
+      if (!configured || !navigator.onLine) {
+        if (initial) setStatus("offline");
         return;
       }
-
-      if (data) {
-        const remote = rowToProgress(data);
+      if (initial) setStatus("syncing");
+      try {
+        const row = await fetchRow(id);
+        if (cancelled) return;
         const local = progressRef.current;
-        if (!local || new Date(remote.updatedAt) > new Date(local.updatedAt)) {
-          setProgress(remote);
-          writeStoredProgress(remote);
-        }
-      } else if (progressRef.current) {
-        // first time this syncId is seen remotely — seed the row
-        await supabase!.from("hxh_progress").upsert(progressToRow(progressRef.current));
-      }
-      setStatus("synced");
-    }
-
-    pullRemote();
-
-    const channel = supabase
-      .channel(`hxh_progress:${syncId}`)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "hxh_progress", filter: `sync_id=eq.${syncId}` },
-        (payload) => {
-          if (payload.eventType === "DELETE") return;
-          const remote = rowToProgress(payload.new);
-          const local = progressRef.current;
+        if (row) {
+          const remote = rowToProgress(row);
           if (!local || new Date(remote.updatedAt) > new Date(local.updatedAt)) {
             setProgress(remote);
             writeStoredProgress(remote);
+          } else if (initial && new Date(remote.updatedAt) < new Date(local.updatedAt)) {
+            // this device has newer changes that never reached the server
+            await saveRow(progressToRow(local));
           }
-        },
-      )
-      .subscribe();
+        } else if (local) {
+          // first time this syncId is seen remotely — seed the row
+          await saveRow(progressToRow(local));
+        }
+        if (!cancelled) setStatus("synced");
+      } catch (error) {
+        if (cancelled) return;
+        if (error instanceof NotConfiguredError) configured = false;
+        setStatus(error instanceof NotConfiguredError ? "offline" : "error");
+      }
+    }
+
+    pullRemote(true);
+
+    function pullIfVisible() {
+      if (document.visibilityState === "visible") pullRemote(false);
+    }
+    const timer = setInterval(pullIfVisible, POLL_MS);
+    document.addEventListener("visibilitychange", pullIfVisible);
 
     return () => {
       cancelled = true;
-      supabase.removeChannel(channel);
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", pullIfVisible);
     };
   }, [syncId]);
 
@@ -175,14 +164,17 @@ export function useProgress() {
   }, []);
 
   const pushRemote = useCallback(async (next: Progress) => {
-    const supabase = getSupabaseClient();
-    if (!supabase || !navigator.onLine) {
+    if (!navigator.onLine) {
       setStatus("offline");
       return;
     }
     setStatus("syncing");
-    const { error } = await supabase.from("hxh_progress").upsert(progressToRow(next));
-    setStatus(error ? "error" : "synced");
+    try {
+      await saveRow(progressToRow(next));
+      setStatus("synced");
+    } catch (error) {
+      setStatus(error instanceof NotConfiguredError ? "offline" : "error");
+    }
   }, []);
 
   const commit = useCallback(
@@ -270,7 +262,6 @@ export function useProgress() {
     progress,
     status,
     isOnline,
-    isSupabaseConfigured,
     setEpisode,
     nudgeEpisode,
     setTargetPace,
